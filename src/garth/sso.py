@@ -8,6 +8,7 @@ from typing import Any, Literal
 from urllib.parse import parse_qs
 
 import requests
+from curl_cffi.requests import Session as CffiSession
 from requests import Session
 from requests_oauthlib import OAuth1Session
 
@@ -30,8 +31,9 @@ OAUTH_USER_AGENT = {"User-Agent": "com.garmin.android.apps.connectmobile"}
 # The SSO endpoints run in a WebView, so requests must look like a
 # browser — not a Python HTTP client.
 _SSO_UA = (
-    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) "
-    "AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148"
+    "Mozilla/5.0 (Linux; Android 14; Pixel 8 Build/UQ1A.240205.002) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Mobile Safari/537.36"
 )
 SSO_PAGE_HEADERS = {
     "User-Agent": _SSO_UA,
@@ -42,6 +44,19 @@ SSO_PAGE_HEADERS = {
     "Sec-Fetch-Mode": "navigate",
     "Sec-Fetch-Dest": "document",
 }
+
+# Shared curl_cffi session for SSO requests (bypasses Cloudflare TLS
+# fingerprinting by impersonating a real Chrome browser).
+_cffi_sess: CffiSession | None = None
+
+
+def _get_cffi_session(client: http.Client) -> CffiSession:
+    global _cffi_sess
+    if _cffi_sess is None:
+        _cffi_sess = CffiSession(impersonate="chrome")
+    if client.sess.proxies:
+        _cffi_sess.proxies = dict(client.sess.proxies)
+    return _cffi_sess
 
 
 class GarminOAuth1Session(OAuth1Session):
@@ -99,24 +114,26 @@ def login(
 ):
     client = client or http.client
     service_url = f"https://mobile.integration.{client.domain}/gcm/android"
+    sso_base = f"https://sso.{client.domain}"
     login_params = {
         "clientId": CLIENT_ID,
         "locale": "en-US",
         "service": service_url,
     }
 
-    # Set cookies
-    client.get(
-        "sso",
-        "/mobile/sso/en/sign-in",
+    cffi = _get_cffi_session(client)
+
+    # Set cookies via curl_cffi to bypass Cloudflare TLS fingerprinting
+    cffi.get(
+        f"{sso_base}/mobile/sso/en/sign-in",
         params={"clientId": CLIENT_ID},
         headers={**SSO_PAGE_HEADERS, "Sec-Fetch-Site": "none"},
+        timeout=client.timeout,
     )
 
-    # Submit login
-    client.post(
-        "sso",
-        "/mobile/api/login",
+    # Submit login via curl_cffi
+    resp = cffi.post(
+        f"{sso_base}/mobile/api/login",
         params=login_params,
         headers=SSO_PAGE_HEADERS,
         json={
@@ -125,8 +142,10 @@ def login(
             "rememberMe": False,
             "captchaToken": "",
         },
+        timeout=client.timeout,
     )
-    resp_json = client.last_resp.json()
+    resp.raise_for_status()
+    resp_json = resp.json()
     resp_type = resp_json.get("responseStatus", {}).get("type")
 
     if resp_type == SSO_SUCCESSFUL:
@@ -214,9 +233,10 @@ def handle_mfa(
         mfa_code = asyncio.run(prompt_mfa())
     else:
         mfa_code = prompt_mfa()
-    client.post(
-        "sso",
-        "/mobile/api/mfa/verifyCode",
+    cffi = _get_cffi_session(client)
+    sso_base = f"https://sso.{client.domain}"
+    resp = cffi.post(
+        f"{sso_base}/mobile/api/mfa/verifyCode",
         params=login_params,
         headers=SSO_PAGE_HEADERS,
         json={
@@ -226,8 +246,10 @@ def handle_mfa(
             "reconsentList": [],
             "mfaSetup": False,
         },
+        timeout=client.timeout,
     )
-    resp_json = _parse_sso_response(client.last_resp.json(), SSO_SUCCESSFUL)
+    resp.raise_for_status()
+    resp_json = _parse_sso_response(resp.json(), SSO_SUCCESSFUL)
     return resp_json["serviceTicketId"]
 
 
@@ -256,13 +278,14 @@ def _complete_login(
 ) -> tuple[OAuth1Token, OAuth2Token]:
     # Sets Cloudflare LB cookie for backend pinning — best-effort
     try:
-        client.get(
-            "sso",
-            "/portal/sso/embed",
+        cffi = _get_cffi_session(client)
+        sso_base = f"https://sso.{client.domain}"
+        cffi.get(
+            f"{sso_base}/portal/sso/embed",
             headers={**SSO_PAGE_HEADERS, "Sec-Fetch-Site": "same-origin"},
-            referrer=True,
+            timeout=client.timeout,
         )
-    except GarthException:  # pragma: no cover
+    except Exception:
         pass
 
     oauth1 = get_oauth1_token(ticket, client)
