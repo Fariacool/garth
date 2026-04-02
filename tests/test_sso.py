@@ -170,15 +170,17 @@ def test_parse_sso_response_no_expected():
 def test_handle_mfa_http_error(monkeypatch, client: Client):
     from unittest.mock import MagicMock
 
-    def mock_post(*a, **kw):
-        raise GarthHTTPError(
-            msg="MFA verification failed",
-            error=requests.HTTPError(response=MagicMock()),
-        )
+    mock_resp = MagicMock()
+    mock_resp.ok = False
+    mock_resp.status_code = 401
+    mock_resp.reason = "Unauthorized"
+    mock_resp.raise_for_status.side_effect = requests.HTTPError(
+        response=mock_resp
+    )
 
-    monkeypatch.setattr(client, "post", mock_post)
+    monkeypatch.setattr(client.sess, "post", lambda *a, **kw: mock_resp)
 
-    with pytest.raises(GarthHTTPError, match="MFA verification failed"):
+    with pytest.raises(GarthHTTPError, match="Error in MFA verification"):
         sso.handle_mfa(client, {"clientId": "X"}, lambda: "123456")
 
 
@@ -194,8 +196,9 @@ def test_login_unexpected_response_type(monkeypatch, client: Client):
     }
 
     call_count = 0
+    original_request = client.sess.request
 
-    def mock_request(method, *args, **kwargs):
+    def mock_sess_request(method, *args, **kwargs):
         nonlocal call_count
         call_count += 1
         mock_resp = MagicMock()
@@ -204,10 +207,11 @@ def test_login_unexpected_response_type(monkeypatch, client: Client):
         # First call is the cookie GET, second is the login POST
         if call_count == 2:
             mock_resp.json.return_value = unexpected_json
-        client.last_resp = mock_resp
         return mock_resp
 
-    monkeypatch.setattr(client, "request", mock_request)
+    monkeypatch.setattr(client.sess, "request", mock_sess_request)
+    monkeypatch.setattr(client.sess, "get", lambda *a, **kw: mock_sess_request("GET", *a, **kw))
+    monkeypatch.setattr(client.sess, "post", lambda *a, **kw: mock_sess_request("POST", *a, **kw))
 
     with pytest.raises(GarthException, match="CAPTCHA_REQUIRED"):
         sso.login("user@example.com", "password", client=client)

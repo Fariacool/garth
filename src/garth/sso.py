@@ -14,7 +14,7 @@ from requests_oauthlib import OAuth1Session
 
 from . import http
 from .auth_tokens import OAuth1Token, OAuth2Token
-from .exc import GarthException
+from .exc import GarthException, GarthHTTPError
 
 
 CLIENT_ID = "GCM_ANDROID_DARK"
@@ -144,7 +144,10 @@ def login(
         },
         timeout=client.timeout,
     )
-    resp.raise_for_status()
+    try:
+        resp.raise_for_status()
+    except Exception as e:
+        raise GarthHTTPError(msg="Error in login", error=e)
     resp_json = resp.json()
     resp_type = resp_json.get("responseStatus", {}).get("type")
 
@@ -248,7 +251,10 @@ def handle_mfa(
         },
         timeout=client.timeout,
     )
-    resp.raise_for_status()
+    try:
+        resp.raise_for_status()
+    except Exception as e:
+        raise GarthHTTPError(msg="Error in MFA verification", error=e)
     resp_json = _parse_sso_response(resp.json(), SSO_SUCCESSFUL)
     return resp_json["serviceTicketId"]
 

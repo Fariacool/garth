@@ -24,6 +24,15 @@ def _clean_env(monkeypatch):
     monkeypatch.delenv("GARTH_TOKEN", raising=False)
 
 
+@pytest.fixture(autouse=True)
+def _mock_cffi_session(monkeypatch):
+    """Route curl_cffi SSO requests through requests.Session so VCR can
+    intercept them during test playback."""
+    from garth import sso
+
+    monkeypatch.setattr(sso, "_get_cffi_session", lambda client: client.sess)
+
+
 @pytest.fixture
 def session():
     return Session()
